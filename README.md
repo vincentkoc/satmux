@@ -28,6 +28,15 @@ produced 1,703 bytes with zlib 1.3.1 versus 1,985 with isal 1.9.1 in one run.
 A faster encoder can cost more airtime. The upstream flight results below
 are not measurements of these changes.
 
+## Carrier selection
+
+A warm connection is selected in one scan. Load, outstanding opens and
+queued bytes still take priority. Equal candidates rotate by carrier ID,
+including after a reconnect. Requests without a carrier wait for a readiness
+notification instead of polling every 50 ms, with the same eight-second limit.
+Run `python3 bin/bench-pool.py` to compare selection CPU and a simulated
+cold start against the previous policy. It does not measure satellite RTT.
+
 ## Upstream measurements
 
 Measured inflight over Inmarsat GX Ka-band (`~620 ms` RTT, SITA `AS206433` Amsterdam ground station):

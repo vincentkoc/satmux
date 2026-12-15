@@ -139,8 +139,9 @@ class CarrierConn:
             self._load_ts = now
         self._load_bytes += n
 
-    def current_load(self) -> float:
-        now = time.monotonic()
+    def current_load(self, now=None) -> float:
+        if now is None:
+            now = time.monotonic()
         dt = max(0.0, now - self._load_ts)
         return self._load_bytes * (0.35 ** dt)
 
@@ -506,6 +507,61 @@ async def run_server(listen_host: str, listen_port: int, psk: bytes, compress=zl
 
 # ======================== CLIENT ========================
 
+class CarrierPool:
+    """One event loop owns the pool. Select and reserve without yielding."""
+    def __init__(self):
+        self.connections = {}
+        self.changed = asyncio.Event()
+        self.last = 0
+
+    def add(self, cc):
+        self.connections[cc.cid] = cc
+        self.changed.set()
+
+    def discard_stream(self, cc, sid):
+        st = cc.streams.pop(sid, None)
+        if st is not None:
+            st["closed"] = True
+            if not st.get("got_first_byte"):
+                cc.inflight_opens = max(0, cc.inflight_opens - 1)
+
+    def pick(self):
+        best = None
+        now = time.monotonic()
+        for c in self.connections.values():
+            if not c.alive or c.writer.is_closing():
+                continue
+            load = c.current_load(now)
+            score = (0 if load < 4096 else 1 if load < 65536 else 2,
+                     c.inflight_opens, int(load // 4096),
+                     c.writer.transport.get_write_buffer_size(),
+                     c.cid <= self.last, c.cid)
+            if best is None or score < best_score:
+                best, best_score = c, score
+        if best is not None:
+            self.last = best.cid
+        return best
+
+    async def acquire(self, timeout=8.0):
+        cc = self.pick()
+        if cc is not None:
+            return cc
+        deadline = time.monotonic() + timeout
+        while True:
+            # No await between the failed pick and clear: arrivals cannot be lost.
+            self.changed.clear()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            try:
+                await asyncio.wait_for(self.changed.wait(), remaining)
+            except asyncio.TimeoutError:
+                return None
+            cc = self.pick()
+            if cc is not None:
+                return cc
+
+
 async def run_client(
     server_host: str,
     server_port: int,
@@ -518,33 +574,15 @@ async def run_client(
     compress=zlib.compress,
 ):
     verified_tls = ssl.create_default_context()
-    carriers = {}
+    pool = CarrierPool()
+    carriers = pool.connections
     sess_id = os.urandom(16)
-    rr = 0
-
-    def pick_carrier() -> CarrierConn:
-        nonlocal rr
-        live = [c for c in carriers.values() if c.alive and not c.writer.is_closing()]
-        if not live:
-            return None
-        def score(c: CarrierConn):
-            ld = c.current_load()
-            busy_bucket = 0 if ld < 4096 else (1 if ld < 65536 else 2)
-            return (
-                busy_bucket,
-                c.inflight_opens,
-                int(ld // 4096),
-                c.writer.transport.get_write_buffer_size(),
-                (c.cid + rr) % 97,
-            )
-        live.sort(key=score)
-        rr = (rr + 1) % 97
-        return live[0]
 
     async def maintain_carrier(idx: int):
         backoff = 1.0
         while True:
             cc = None
+            writer = None
             try:
                 reader, writer = await asyncio.wait_for(asyncio.open_connection(server_host, server_port), timeout=12.0)
                 sock = writer.get_extra_info("socket")
@@ -561,7 +599,7 @@ async def run_client(
 
                 c2s, s2c = derive_keys(psk, nonce, sess_id)
                 cc = CarrierConn(idx, reader, writer, is_server=False, tx_key=c2s, rx_key=s2c, compress=compress)
-                carriers[idx] = cc
+                pool.add(cc)
                 backoff = 1.0
                 print(
                     f"[mux-v3-client] Carrier #{idx} READY (warm pool={len([c for c in carriers.values() if c.alive])}/{num_carriers})",
@@ -595,8 +633,7 @@ async def run_client(
                         if st["writer"].transport.get_write_buffer_size() > 262144:
                             await st["writer"].drain()
                     elif ftype in (FT_FIN, FT_RST):
-                        st["closed"] = True
-                        cc.streams.pop(sid, None)
+                        pool.discard_stream(cc, sid)
                         try:
                             st["writer"].close()
                         except Exception:
@@ -607,6 +644,8 @@ async def run_client(
                 carriers.pop(idx, None)
                 if cc:
                     await cc.close_all()
+                elif writer is not None:
+                    writer.close()
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 1.5, 5.0)
 
@@ -619,11 +658,7 @@ async def run_client(
                     await cc.send_ctrl(FT_PING, 0, now_b)
 
     async def open_optimistic(host: str, port: int, local_writer: asyncio.StreamWriter):
-        t0 = time.time()
-        cc = pick_carrier()
-        while cc is None and time.time() - t0 < 8.0:
-            await asyncio.sleep(0.05)
-            cc = pick_carrier()
+        cc = await pool.acquire()
         if cc is None:
             return None, None, None
 
@@ -634,8 +669,7 @@ async def run_client(
         cc.inflight_opens += 1
         payload = host.encode("utf-8") + b"\x00" + struct.pack("!H", port)
         if not await cc.send_ctrl(FT_OPEN, sid, payload):
-            cc.streams.pop(sid, None)
-            cc.inflight_opens = max(0, cc.inflight_opens - 1)
+            pool.discard_stream(cc, sid)
             return None, None, None
         return cc, sid, st
 
@@ -650,7 +684,9 @@ async def run_client(
                 if not await cc.send_raw(cc.pack_data(sid, data, encrypt=False, level=lvl)):
                     break
         except Exception:
+            pool.discard_stream(cc, sid)
             await cc.send_ctrl(FT_RST, sid)
+            st["writer"].close()
 
     async def handle_socks5(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         cc = None
@@ -692,8 +728,7 @@ async def run_client(
             await pump_local(cc, sid, st, reader)
         except Exception:
             if cc and sid and st and not st["closed"]:
-                st["closed"] = True
-                cc.streams.pop(sid, None)
+                pool.discard_stream(cc, sid)
                 await cc.send_ctrl(FT_RST, sid)
             try:
                 writer.close()
@@ -759,8 +794,7 @@ async def run_client(
                 await pump_local(cc, sid, st, reader)
         except Exception:
             if cc and sid and st and not st["closed"]:
-                st["closed"] = True
-                cc.streams.pop(sid, None)
+                pool.discard_stream(cc, sid)
                 await cc.send_ctrl(FT_RST, sid)
             try:
                 writer.close()
@@ -768,6 +802,7 @@ async def run_client(
                 pass
 
     async def handle_fast_1rtt(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        cc = sid = None
         try:
             line = await asyncio.wait_for(reader.readline(), timeout=10.0)
             if not line:
@@ -792,11 +827,7 @@ async def run_client(
                 writer.close()
                 return
 
-            cc = pick_carrier()
-            t0 = time.time()
-            while cc is None and time.time() - t0 < 8.0:
-                await asyncio.sleep(0.05)
-                cc = pick_carrier()
+            cc = await pool.acquire()
             if cc is None:
                 writer.write(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\nNo warm carrier\n")
                 await writer.drain()
@@ -837,13 +868,15 @@ async def run_client(
             seq = cc.tx_seq
             enc_req = struct.pack("!Q", seq) + xor_keystream(cc.tx_key, seq, comp_req)
             if not await cc.send_ctrl(FT_FETCH, sid, enc_req):
-                cc.streams.pop(sid, None)
-                cc.inflight_opens = max(0, cc.inflight_opens - 1)
+                pool.discard_stream(cc, sid)
                 writer.close()
                 return
 
             await asyncio.wait_for(done_ev.wait(), timeout=30.0)
         except Exception:
+            if cc is not None and sid in cc.streams:
+                pool.discard_stream(cc, sid)
+                await cc.send_ctrl(FT_RST, sid)
             try:
                 writer.close()
             except Exception:
