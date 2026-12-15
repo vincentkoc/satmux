@@ -1,6 +1,34 @@
 # satmux
 
-TCP multiplexer and `1-RTT` HTTP/TLS relay for geostationary (GEO) inflight Wi-Fi (Inmarsat GX, Viasat, Panasonic, SITA). Pure Python 3 stdlib, zero external dependencies.
+TCP multiplexer and `1-RTT` HTTP/TLS relay for geostationary (GEO) inflight Wi-Fi (Inmarsat GX, Viasat, Panasonic, SITA). The default configuration uses only the Python standard library.
+
+## Frame performance in this fork
+
+Keep the default `--compressor zlib` on a metered link. If encoding CPU is
+the bottleneck, install `isal` in the same Python environment and pass
+`--compressor isal` on the sending side. It uses ISA-L level 1 instead of
+zlib level 6 for eligible frames. Both produce zlib streams, so the other
+peer needs no package or flag. A missing optional package is a startup error.
+Port 443 tunnels still carry raw TLS bytes. Neither codec can shrink that
+ciphertext. The server also skips client-only load accounting.
+
+Compare wire bytes and process CPU locally, without opening a connection:
+
+```sh
+python3 -m unittest discover -s tests
+python3 bin/bench-frames.py
+# In a disposable environment with the optional dependency:
+python3 -m pip install isal
+python3 bin/bench-frames.py --compressor isal
+```
+
+The benchmark includes the seven-byte header and a buffered in-memory writer,
+not socket I/O or link latency. For example, the seeded 16 KiB JSON case
+produced 1,703 bytes with zlib 1.3.1 versus 1,985 with isal 1.9.1 in one run.
+A faster encoder can cost more airtime. The upstream flight results below
+are not measurements of these changes.
+
+## Upstream measurements
 
 Measured inflight over Inmarsat GX Ka-band (`~620 ms` RTT, SITA `AS206433` Amsterdam ground station):
 

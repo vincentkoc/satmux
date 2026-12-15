@@ -30,7 +30,8 @@ import urllib.parse
 import zlib
 
 HDR_FMT = "!BIH"
-HDR_LEN = struct.calcsize(HDR_FMT)
+HEADER = struct.Struct(HDR_FMT)
+HDR_LEN = HEADER.size
 MAX_CHUNK = 16384
 
 FT_OPEN = 1        # 0-RTT pipelined stream open: host + \x00 + uint16_be(port)
@@ -82,6 +83,26 @@ def xor_keystream(subkey: bytes, seq: int, data: bytes) -> bytes:
     return (int.from_bytes(data, "little") ^ int.from_bytes(ks, "little")).to_bytes(n, "little")
 
 
+def get_compressor(name):
+    """Select a local encoder. All peers still decode ordinary zlib streams."""
+    if name == "zlib":
+        return zlib.compress
+    if name != "isal":
+        raise ValueError(f"Unknown compressor: {name}")
+    try:
+        from isal import isal_zlib
+    except ImportError as exc:
+        raise ValueError("--compressor isal requires the optional isal package") from exc
+
+    def compress(data, level):
+        # ISA-L has a different level scale. Only substitute the normal level 6 path.
+        if level == 6:
+            return isal_zlib.compress(data, 1)
+        return zlib.compress(data, level)
+
+    return compress
+
+
 class CarrierConn:
     def __init__(
         self,
@@ -91,6 +112,7 @@ class CarrierConn:
         is_server: bool,
         tx_key: bytes,
         rx_key: bytes,
+        compress=zlib.compress,
     ):
         self.cid = cid
         self.reader = reader
@@ -98,6 +120,7 @@ class CarrierConn:
         self.is_server = is_server
         self.tx_key = tx_key
         self.rx_key = rx_key
+        self.compress = compress
         self.tx_seq = 0
         self.streams = {}
         self.next_sid = 1
@@ -123,16 +146,16 @@ class CarrierConn:
 
     def pack_data(self, sid: int, data: bytes, encrypt: bool = False, level: int = 6) -> bytes:
         if encrypt:
-            comp = zlib.compress(data, level)
+            comp = self.compress(data, level)
             self.tx_seq += 1
             seq = self.tx_seq
             enc = struct.pack("!Q", seq) + xor_keystream(self.tx_key, seq, comp)
-            return struct.pack(HDR_FMT, FT_DATA_ENC, sid, len(enc)) + enc
-        if len(data) >= 128 and level > 0:
-            comp = zlib.compress(data, level)
+            return HEADER.pack(FT_DATA_ENC, sid, len(enc)) + enc
+        if level > 0 and len(data) >= 128:
+            comp = self.compress(data, level)
             if len(comp) + 8 < len(data):
-                return struct.pack(HDR_FMT, FT_DATA_ZLIB, sid, len(comp)) + comp
-        return struct.pack(HDR_FMT, FT_DATA_RAW, sid, len(data)) + data
+                return HEADER.pack(FT_DATA_ZLIB, sid, len(comp)) + comp
+        return HEADER.pack(FT_DATA_RAW, sid, len(data)) + data
 
     def unpack_enc(self, payload: bytes) -> bytes:
         seq = struct.unpack("!Q", payload[:8])[0]
@@ -144,7 +167,9 @@ class CarrierConn:
             self.alive = False
             return False
         try:
-            self.record_bytes(len(buf))
+            # Only the client scores carriers when opening a stream.
+            if not self.is_server:
+                self.record_bytes(len(buf))
             self.writer.write(buf)
             if self.writer.transport.get_write_buffer_size() > 262144:
                 async with self.write_lock:
@@ -155,7 +180,7 @@ class CarrierConn:
             return False
 
     async def send_ctrl(self, ftype: int, sid: int, payload: bytes = b"") -> bool:
-        return await self.send_raw(struct.pack(HDR_FMT, ftype, sid, len(payload)) + payload)
+        return await self.send_raw(HEADER.pack(ftype, sid, len(payload)) + payload)
 
     async def close_all(self):
         self.alive = False
@@ -182,7 +207,7 @@ def derive_keys(psk: bytes, nonce: bytes, sess_id: bytes):
 
 # ======================== SERVER ========================
 
-async def run_server(listen_host: str, listen_port: int, psk: bytes):
+async def run_server(listen_host: str, listen_port: int, psk: bytes, compress=zlib.compress):
     upstream_ssl = ssl.create_default_context()
     cid_seq = 0
 
@@ -419,11 +444,11 @@ async def run_server(listen_host: str, listen_port: int, psk: bytes):
             return
 
         c2s, s2c = derive_keys(psk, nonce, sess_id)
-        cc = CarrierConn(cid_seq, reader, writer, is_server=True, tx_key=s2c, rx_key=c2s)
+        cc = CarrierConn(cid_seq, reader, writer, is_server=True, tx_key=s2c, rx_key=c2s, compress=compress)
         try:
             while cc.alive:
                 hdr = await reader.readexactly(HDR_LEN)
-                ftype, sid, plen = struct.unpack(HDR_FMT, hdr)
+                ftype, sid, plen = HEADER.unpack(hdr)
                 payload = await reader.readexactly(plen) if plen else b""
                 if ftype == FT_PING:
                     await cc.send_ctrl(FT_PONG, 0, payload)
@@ -490,6 +515,7 @@ async def run_client(
     http_port: int,
     fast_port: int,
     gh_sock: str = "/tmp/satmux-gh-tls.sock",
+    compress=zlib.compress,
 ):
     verified_tls = ssl.create_default_context()
     carriers = {}
@@ -534,7 +560,7 @@ async def run_client(
                     raise RuntimeError("Bad server HMAC")
 
                 c2s, s2c = derive_keys(psk, nonce, sess_id)
-                cc = CarrierConn(idx, reader, writer, is_server=False, tx_key=c2s, rx_key=s2c)
+                cc = CarrierConn(idx, reader, writer, is_server=False, tx_key=c2s, rx_key=s2c, compress=compress)
                 carriers[idx] = cc
                 backoff = 1.0
                 print(
@@ -544,7 +570,7 @@ async def run_client(
 
                 while cc.alive:
                     hdr = await reader.readexactly(HDR_LEN)
-                    ftype, sid, plen = struct.unpack(HDR_FMT, hdr)
+                    ftype, sid, plen = HEADER.unpack(hdr)
                     payload = await reader.readexactly(plen) if plen else b""
                     cc.record_bytes(HDR_LEN + plen)
                     if ftype == FT_PONG:
@@ -806,7 +832,7 @@ async def run_client(
             cc.inflight_opens += 1
 
             raw_req = "\n".join([method, url] + hdrs).encode("utf-8")
-            comp_req = zlib.compress(raw_req, 6)
+            comp_req = cc.compress(raw_req, 6)
             cc.tx_seq += 1
             seq = cc.tx_seq
             enc_req = struct.pack("!Q", seq) + xor_keystream(cc.tx_key, seq, comp_req)
@@ -974,15 +1000,22 @@ def main():
     ap.add_argument("--http-port", type=int, default=8080)
     ap.add_argument("--fast-port", type=int, default=8081)
     ap.add_argument("--gh-sock", default=os.environ.get("SATMUX_GH_SOCK", "/tmp/satmux-gh-tls.sock"))
+    ap.add_argument("--compressor", choices=("zlib", "isal"), default="zlib",
+                    help="outgoing zlib encoder; isal trades bandwidth for CPU (optional)")
     args = ap.parse_args()
+    try:
+        compress = get_compressor(args.compressor)
+    except ValueError as exc:
+        ap.error(str(exc))
     if not args.psk_hex:
         sys.exit("Missing --psk-hex or ORB_MUX_PSK")
     psk = bytes.fromhex(args.psk_hex)
     if args.mode == "server":
-        asyncio.run(run_server(args.host, args.port, psk))
+        asyncio.run(run_server(args.host, args.port, psk, compress=compress))
     else:
         asyncio.run(
-            run_client(args.host, args.port, psk, args.carriers, args.socks_port, args.http_port, args.fast_port, args.gh_sock)
+            run_client(args.host, args.port, psk, args.carriers, args.socks_port,
+                       args.http_port, args.fast_port, args.gh_sock, compress=compress)
         )
 
 
